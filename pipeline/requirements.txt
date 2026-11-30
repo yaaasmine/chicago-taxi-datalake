@@ -1,0 +1,7 @@
+dagster==1.13.30
+dagster-webserver==1.13.30
+dagster-postgres==0.29.30
+pyspark==3.5.8
+delta-spark==3.3.3
+boto3==1.44.2
+requests==2.34.2
