@@ -1,0 +1,140 @@
+# Local lakehouse: MinIO (object storage) + Dagster (orchestration) + PySpark/Delta Lake (processing)
+# + a FastAPI/DuckDB service and a Streamlit dashboard exposing the gold layer.
+#
+#   docker compose up -d --build
+#   make run            (or: Dagster UI -> taxi_trips_pipeline -> backfill all partitions)
+#   -> Dagster UI   http://localhost:3000
+#   -> Dashboard    http://localhost:8501
+#   -> Gold API     http://localhost:8000/docs
+#   -> MinIO UI     http://localhost:9001   (bronze / silver / gold buckets)
+#
+# Every variable has a default, so a .env file is optional (see .env.example).
+
+name: taxi-datalake
+
+x-s3-env: &s3-env
+  S3_ENDPOINT: http://minio:9000
+  S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+
+x-dagster-common: &dagster-common
+  build:
+    context: .
+    dockerfile: docker/dagster/Dockerfile
+  image: taxi-datalake/dagster:local
+  environment:
+    <<: *s3-env
+    DAGSTER_PG_HOST: postgres
+    DAGSTER_PG_DB: ${POSTGRES_DB:-dagster}
+    DAGSTER_PG_USER: ${POSTGRES_USER:-dagster}
+    DAGSTER_PG_PASSWORD: ${POSTGRES_PASSWORD:-dagster}
+    INGEST_START_DATE: ${INGEST_START_DATE:-2023-01-01}
+    INGEST_END_DATE: ${INGEST_END_DATE:-2023-04-01}
+    INGEST_PAGE_SIZE: ${INGEST_PAGE_SIZE:-50000}
+    INGEST_MAX_ROWS_PER_MONTH: ${INGEST_MAX_ROWS_PER_MONTH:-0}
+    INGEST_PARALLEL_MONTHS: ${INGEST_PARALLEL_MONTHS:-3}
+    SODA_APP_TOKEN: ${SODA_APP_TOKEN:-}
+    SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-3g}
+  volumes:
+    - dagster_shared:/opt/dagster/shared
+
+services:
+  postgres:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-dagster}
+      POSTGRES_USER: ${POSTGRES_USER:-dagster}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dagster}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    # Community build of MinIO (upstream stopped publishing Docker images in 2025).
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # One-shot job: waits for MinIO and creates the bronze / silver / gold buckets.
+  datalake-init:
+    <<: *dagster-common
+    command: ["python", "-m", "taxi_pipeline.bootstrap"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+  dagster-webserver:
+    <<: *dagster-common
+    command: ["dagster-webserver", "-h", "0.0.0.0", "-p", "3000", "-w", "/opt/dagster/dagster_home/workspace.yaml"]
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:3000/server_info"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      postgres:
+        condition: service_healthy
+      datalake-init:
+        condition: service_completed_successfully
+
+  # The daemon launches the queued runs, so Spark runs inside this container.
+  dagster-daemon:
+    <<: *dagster-common
+    # tini as PID 1: reaps the Spark JVMs of finished runs (otherwise they pile up as zombies)
+    init: true
+    command: ["dagster-daemon", "run", "-w", "/opt/dagster/dagster_home/workspace.yaml"]
+    ports:
+      - "4040:4040"   # Spark UI while a run is in progress
+    depends_on:
+      postgres:
+        condition: service_healthy
+      datalake-init:
+        condition: service_completed_successfully
+
+  api:
+    build:
+      context: ./api
+    image: taxi-datalake/api:local
+    environment:
+      <<: *s3-env
+    ports:
+      - "8000:8000"
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  dashboard:
+    build:
+      context: ./dashboard
+    image: taxi-datalake/dashboard:local
+    environment:
+      API_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  minio_data:
+  dagster_shared:
