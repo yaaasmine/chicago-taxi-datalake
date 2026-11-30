@@ -1,0 +1,39 @@
+# Dagster instance config, shared by the webserver and the daemon.
+
+# Runs, events and schedules are stored in Postgres so both containers see the same state.
+storage:
+  postgres:
+    postgres_db:
+      hostname:
+        env: DAGSTER_PG_HOST
+      db_name:
+        env: DAGSTER_PG_DB
+      username:
+        env: DAGSTER_PG_USER
+      password:
+        env: DAGSTER_PG_PASSWORD
+      port: 5432
+
+# Runs are queued and launched by the daemon, one at a time: a Spark run uses
+# most of the container memory, so concurrent runs would compete for RAM.
+run_coordinator:
+  module: dagster._core.run_coordinator
+  class: QueuedRunCoordinator
+  config:
+    max_concurrent_runs: 1
+
+# Shared volume so the webserver can display the stdout/stderr of runs executed by the daemon.
+compute_logs:
+  module: dagster._core.storage.local_compute_log_manager
+  class: LocalComputeLogManager
+  config:
+    base_dir: /opt/dagster/shared/compute_logs
+
+local_artifact_storage:
+  module: dagster._core.storage.root
+  class: LocalArtifactStorage
+  config:
+    base_dir: /opt/dagster/shared/storage
+
+telemetry:
+  enabled: false
