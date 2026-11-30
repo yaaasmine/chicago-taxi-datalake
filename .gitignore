@@ -1,0 +1,13 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+data/
+spark-warehouse/
+metastore_db/
+derby.log
+.idea/
+.vscode/
+.ruff_cache/
